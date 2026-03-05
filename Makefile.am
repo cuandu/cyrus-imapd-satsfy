@@ -810,6 +810,7 @@ include_HEADERS = \
     lib/stristr.h \
     lib/times.h \
     lib/tok.h \
+    lib/twom.h \
     lib/wildmat.h \
     lib/xmalloc.h \
     lib/xsha1.h \
@@ -834,7 +835,8 @@ noinst_HEADERS += \
     lib/vparse.h \
     lib/xstrlcat.h \
     lib/xstrlcpy.h \
-    lib/xstrnchr.h
+    lib/xstrnchr.h \
+    lib/xxhash.h
 
 imap_arbitron_SOURCES = imap/arbitron.c imap/cli_fatal.c imap/mutex_fake.c
 imap_arbitron_LDADD = $(LD_UTILITY_ADD)
@@ -1477,6 +1479,7 @@ lib_libcyrus_la_SOURCES = \
     lib/cyrusdb_flat.c \
     lib/cyrusdb_quotalegacy.c \
     lib/cyrusdb_skiplist.c \
+    lib/cyrusdb_twom.c \
     lib/cyrusdb_twoskip.c \
     lib/glob.c \
     lib/htmlchar.c \
@@ -1500,6 +1503,7 @@ lib_libcyrus_la_SOURCES = \
     lib/signals.c \
     lib/stristr.c \
     lib/times.c \
+    lib/twom.c \
     lib/wildmat.c
 if USE_CYRUSDB_SQL
 lib_libcyrus_la_SOURCES += lib/cyrusdb_sql.c
