@@ -89,9 +89,13 @@ static void _ensure_mapped(struct mappedfile *mf, size_t offset, int update)
             offset = mf->map_size;
     }
 
-    /* always give refresh another go, we may be map_nommap */
-    buf_refresh_mmap(&mf->map_buf, /*onceonly*/0, mf->fd, mf->fname,
-                  offset, /*mboxname*/NULL);
+    /* Read-only files are safe for demand-paged mmap (onceonly=1)
+     * because the fd is O_RDONLY -- no writes can ever occur through
+     * it, so the mapped data is always stable on disk.  Read-write
+     * files must use read() (onceonly=0) to guarantee seeing their
+     * own writes on platforms with non-unified buffer caches. */
+    buf_refresh_mmap(&mf->map_buf, /*onceonly*/!mf->is_rw, mf->fd,
+                  mf->fname, offset, /*mboxname*/NULL);
 
     mf->map_size = offset;
 }
