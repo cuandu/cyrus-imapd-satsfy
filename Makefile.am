@@ -636,6 +636,7 @@ cunit_TESTS = \
     cunit/imparse.testc \
     cunit/libconfig.testc \
     cunit/mailbox.testc \
+    cunit/mappedfile.testc \
     cunit/mboxname.testc \
     cunit/md5.testc \
     cunit/message.testc \

@@ -61,9 +61,11 @@
 
 #include <libgen.h>
 #include <stdlib.h>
+#include <string.h>
 #include <limits.h>
 #include <errno.h>
 #include <syslog.h>
+#include <sysexits.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -79,6 +81,128 @@
 #include "util.h"
 #include "xmalloc.h"
 
+/*
+ * Read-write mappings cannot use mmap: on platforms whose buffer cache and
+ * VM page cache are not unified (notably OpenBSD) a write() is not
+ * guaranteed to be visible through a mapping of the same file.  The
+ * previous approach was therefore to read() the entire file back after
+ * every write, which makes a run of N appends cost O(N^2) I/O -- repacking
+ * a cyrus.cache with 100k records re-reads a file growing towards 150MB
+ * once per record and never completes.
+ *
+ * We sidestep both problems by never asking the kernel what we ourselves
+ * just wrote.  The writer already holds those bytes, so it copies them
+ * straight into the mapped buffer (_rw_map_patch).  A full re-read is then
+ * needed only when the file may have changed without our knowledge, which
+ * is exactly the update==0 case: open, lock acquisition and truncate.
+ *
+ * That is sound because a read-write mappedfile is only ever written by the
+ * process holding the relevant exclusive lock -- for cyrus.cache that is
+ * the mailbox index lock (cache_getfile() opens read-only unless the caller
+ * holds it exclusively), and mappedfile_writelock() re-reads on acquisition
+ * anyway.  The read path already relied on this: cache_parserecord() reads
+ * straight out of mappedfile_buf() without refreshing.
+ *
+ * The buffer grows geometrically, so a long run of appends costs O(N)
+ * copying in total rather than O(N^2).
+ */
+
+/* largest amount we will over-allocate the read-write map buffer by */
+#define MAPPEDFILE_GROW_MAX (64 * 1024 * 1024)
+
+/* Ensure the read-write map buffer can hold 'size' bytes plus a trailing
+ * NUL, preserving whatever is already in it. */
+static void _rw_map_reserve(struct mappedfile *mf, size_t size)
+{
+    struct buf *buf = &mf->map_buf;
+    size_t need = size + 1;
+    size_t alloc;
+
+    if (buf->alloc >= need)
+        return;
+
+    /* Double while small so that a run of appends is amortised O(N), but
+     * cap the increment so a large cyrus.cache does not round up to twice
+     * its size in RSS. */
+    alloc = buf->alloc ? buf->alloc : 1024;
+    while (alloc < need) {
+        size_t grow = alloc;
+        if (grow > MAPPEDFILE_GROW_MAX)
+            grow = MAPPEDFILE_GROW_MAX;
+        alloc += grow;
+    }
+
+    if (buf->flags & BUF_MMAP) {
+        /* came from map_refresh(); copy out before releasing the mapping */
+        size_t len = buf->len;
+        char *newbuf = xmalloc(alloc);
+        if (len)
+            memcpy(newbuf, buf->s, len);
+        map_free((const char **)&buf->s, &buf->len);
+        buf->s = newbuf;
+        buf->len = len;
+        buf->flags &= ~BUF_MMAP;
+    }
+    else {
+        buf->s = xrealloc(buf->s, alloc);
+    }
+
+    buf->alloc = alloc;
+}
+
+/* Re-read the whole file into the read-write map buffer.  Only correct to
+ * skip when we know exactly what changed - see the comment above. */
+static void _rw_map_reread(struct mappedfile *mf, size_t size)
+{
+    struct buf *buf = &mf->map_buf;
+    ssize_t n;
+
+    _rw_map_reserve(mf, size);
+
+    if (size) {
+        if (lseek(mf->fd, 0, SEEK_SET) < 0) {
+            xsyslog(LOG_ERR, "IOERROR: lseek failed",
+                             "filename=<%s>", mf->fname);
+            fatal("failed to seek mappedfile", EX_IOERR);
+        }
+        n = retry_read(mf->fd, buf->s, size);
+        if (n < 0 || (size_t)n != size) {
+            xsyslog(LOG_ERR, "IOERROR: read failed",
+                             "filename=<%s> size=<" SIZE_T_FMT ">",
+                             mf->fname, size);
+            fatal("failed to read mappedfile", EX_IOERR);
+        }
+    }
+
+    buf->len = size;
+    buf->s[size] = '\0';
+}
+
+/* Copy bytes the caller has just written to the file at 'offset' into the
+ * mapped buffer, keeping the map coherent without re-reading the file. */
+static void _rw_map_patch(struct mappedfile *mf, size_t offset,
+                          const void *base, size_t len)
+{
+    struct buf *buf = &mf->map_buf;
+
+    if (!len)
+        return;
+
+    _rw_map_reserve(mf, offset + len);
+
+    /* a write past the current end leaves a hole, which reads back as
+     * zeroes from the file - match that */
+    if (offset > buf->len)
+        memset(buf->s + buf->len, 0, offset - buf->len);
+
+    memcpy(buf->s + offset, base, len);
+
+    if (offset + len > buf->len) {
+        buf->len = offset + len;
+        buf->s[buf->len] = '\0';
+    }
+}
+
 static void _ensure_mapped(struct mappedfile *mf, size_t offset, int update)
 {
     /* we may be rewriting inside a file, so don't shrink, only extend */
@@ -89,13 +213,22 @@ static void _ensure_mapped(struct mappedfile *mf, size_t offset, int update)
             offset = mf->map_size;
     }
 
-    /* Read-only files are safe for demand-paged mmap (onceonly=1)
-     * because the fd is O_RDONLY -- no writes can ever occur through
-     * it, so the mapped data is always stable on disk.  Read-write
-     * files must use read() (onceonly=0) to guarantee seeing their
-     * own writes on platforms with non-unified buffer caches. */
-    buf_refresh_mmap(&mf->map_buf, /*onceonly*/!mf->is_rw, mf->fd,
-                  mf->fname, offset, /*mboxname*/NULL);
+    if (!mf->is_rw) {
+        /* Read-only files are safe for demand-paged mmap (onceonly=1)
+         * because the fd is O_RDONLY -- no writes can ever occur through
+         * it, so the mapped data is always stable on disk. */
+        buf_refresh_mmap(&mf->map_buf, /*onceonly*/1, mf->fd,
+                      mf->fname, offset, /*mboxname*/NULL);
+    }
+    else if (update) {
+        /* our own write, already copied in by _rw_map_patch() */
+        _rw_map_reserve(mf, offset);
+        assert(mf->map_buf.len >= offset);
+    }
+    else {
+        /* contents may have changed underneath us */
+        _rw_map_reread(mf, offset);
+    }
 
     mf->map_size = offset;
 }
@@ -364,6 +497,7 @@ EXPORTED ssize_t mappedfile_pwrite(struct mappedfile *mf,
         return -1;
     }
 
+    _rw_map_patch(mf, pos, base, written);
     _ensure_mapped(mf, pos+written, /*update*/1);
 
     return written;
@@ -415,6 +549,22 @@ EXPORTED ssize_t mappedfile_pwritev(struct mappedfile *mf,
                             " offset=<" OFF_T_FMT ">",
                          mf->fname, len, offset);
         return -1;
+    }
+
+    /* copy the iovec into the map, honouring a possible short write */
+    {
+        size_t done = 0;
+        off_t at = pos;
+        int i;
+
+        for (i = 0; i < nio && done < (size_t)written; i++) {
+            size_t n = iov[i].iov_len;
+            if (n > (size_t)written - done)
+                n = (size_t)written - done;
+            _rw_map_patch(mf, at, iov[i].iov_base, n);
+            at += n;
+            done += n;
+        }
     }
 
     _ensure_mapped(mf, pos+written, /*update*/1);
